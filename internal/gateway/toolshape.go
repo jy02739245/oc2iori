@@ -132,7 +132,7 @@ func officialToolDefinition(name string, v1 bool) (opencodeToolDefinition, bool)
 }
 
 // officialTool renders one official definition in the wire shape the protocol
-// expects. The 2.x Chat shape marks every tool strict:false, as the client does;
+// expects. The 2.x Chat and Responses shapes mark functions strict:false;
 // the captured 1.x entries carry no strict field and are rendered verbatim.
 func officialTool(protocol wire.Protocol, name string, v1 bool, platform string) map[string]any {
 	description := "Agent tool " + name
@@ -150,49 +150,53 @@ func officialTool(protocol wire.Protocol, name string, v1 bool, platform string)
 	} else if name == "shell" {
 		description = v2ShellDescription(description, platform)
 	}
-	switch protocol {
-	case wire.Chat:
-		function := map[string]any{
-			"name":        name,
-			"description": description,
-			"parameters":  parameters,
-		}
-		if !v1 {
-			function["strict"] = false
-		}
-		return map[string]any{"type": "function", "function": function}
-	case wire.Anthropic:
-		return map[string]any{
-			"name":         name,
-			"description":  description,
-			"input_schema": parameters,
-		}
-	default:
-		return map[string]any{
-			"type":        "function",
-			"name":        name,
-			"description": description,
-			"parameters":  parameters,
-		}
+	if protocol == wire.Anthropic {
+		return map[string]any{"name": name, "description": description, "input_schema": parameters}
 	}
+	function := map[string]any{"name": name, "description": description, "parameters": parameters}
+	if !v1 {
+		function["strict"] = false
+	}
+	if protocol == wire.Chat {
+		return map[string]any{"type": "function", "function": function}
+	}
+	function["type"] = "function"
+	return function
 }
 
-// officialToolset renders the full official set for a lane.
+// officialToolset renders the default set without optional media tools.
 func officialToolset(protocol wire.Protocol, v1 bool, platform string) []any {
-	return officialToolsetVisible(protocol, v1, platform, nil)
+	return officialToolsetVisible(protocol, v1, platform, hiddenOfficialTools(nil, v1), nil)
 }
 
 // officialToolsetVisible renders the official set without the tools a shaped
 // request must hide. A hidden tool is never published, bound or restored, so
 // the model cannot name a tool the client has no way to run.
-func officialToolsetVisible(protocol wire.Protocol, v1 bool, platform string, hidden map[string]bool) []any {
+func officialToolsetVisible(protocol wire.Protocol, v1 bool, platform string, hidden map[string]bool, declared map[string]map[string]any) []any {
 	names := officialToolNames(v1)
 	tools := make([]any, 0, len(names))
 	for _, name := range names {
 		if hidden[name] {
 			continue
 		}
-		tools = append(tools, officialTool(protocol, name, v1, platform))
+		// Responses uses the caller's raw text formats for freeform tools.
+		// Patch sorts between grep and question in the 2.6.7 tool list.
+		if !v1 && protocol == wire.Responses {
+			if name == "question" && declared["patch"]["type"] == "custom" {
+				tools = append(tools, declared["patch"])
+			}
+			if name == "execute" && declared[name]["type"] == "custom" {
+				tools = append(tools, declared[name])
+				continue
+			}
+		}
+		tool := officialTool(protocol, name, v1, platform)
+		if !v1 && protocol == wire.Anthropic {
+			if cache, ok := declared[name]["cache_control"]; ok {
+				tool["cache_control"] = cache
+			}
+		}
+		tools = append(tools, tool)
 	}
 	return tools
 }
@@ -222,10 +226,18 @@ func hiddenOfficialTools(declaredNames []string, v1 bool) map[string]bool {
 			}
 		}
 	}
-	if !command {
-		return nil
-	}
+	// OpenCode registers media tools only when a corresponding model is
+	// available. The gateway delegates execution to the caller, so use its
+	// declared capabilities instead of the gateway's model catalog.
 	hidden := map[string]bool{}
+	for _, name := range []string{"generate_image", "generate_video"} {
+		if !declared[name] {
+			hidden[name] = true
+		}
+	}
+	if !command {
+		return hidden
+	}
 	for _, name := range []string{"read", "write", "edit", "patch"} {
 		if !declared[name] {
 			hidden[name] = true
@@ -291,6 +303,15 @@ func v1BashDescription(base, platform string) string {
 	}
 }
 
+func hasDeclaredTool(names []string, name string) bool {
+	for _, candidate := range names {
+		if strings.EqualFold(candidate, name) {
+			return true
+		}
+	}
+	return false
+}
+
 // renameAndCompleteTools publishes official contracts first, discards same-name
 // client definitions, and appends renamed client-only tools with non-breaking
 // spaces in their descriptions. The mappings restore client tool names and
@@ -309,6 +330,7 @@ func renameAndCompleteTools(payload map[string]any, protocol wire.Protocol, v1 b
 			items = list
 		}
 	}
+	definitions := make(map[string]map[string]any, len(items))
 	declaredNames := make([]string, 0, len(items))
 	for _, item := range items {
 		entry, ok := item.(map[string]any)
@@ -317,6 +339,7 @@ func renameAndCompleteTools(payload map[string]any, protocol wire.Protocol, v1 b
 		}
 		if name, ok := renamableToolName(protocol, entry); ok {
 			declaredNames = append(declaredNames, name)
+			definitions[name] = entry
 		}
 	}
 	if protocol == wire.Chat || protocol == wire.Responses {
@@ -334,7 +357,15 @@ func renameAndCompleteTools(payload map[string]any, protocol wire.Protocol, v1 b
 		}
 	}
 	hidden := hiddenOfficialTools(declaredNames, v1)
-	shaped := officialToolsetVisible(protocol, v1, platform, hidden)
+	if !v1 && protocol == wire.Responses && definitions["patch"]["type"] == "custom" {
+		// A patch-only client does not implement separate edit or write calls.
+		for _, name := range []string{"edit", "write"} {
+			if !hasDeclaredTool(declaredNames, name) {
+				hidden[name] = true
+			}
+		}
+	}
+	shaped := officialToolsetVisible(protocol, v1, platform, hidden, definitions)
 	for _, item := range items {
 		entry, ok := item.(map[string]any)
 		if !ok {
@@ -344,6 +375,10 @@ func renameAndCompleteTools(payload map[string]any, protocol wire.Protocol, v1 b
 		name, ok := renamableToolName(protocol, entry)
 		if !ok {
 			shaped = append(shaped, item)
+			continue
+		}
+		if !v1 && protocol == wire.Responses && (name == "patch" || name == "execute") && definitions[name]["type"] == "custom" {
+			renames.Add(name, name)
 			continue
 		}
 		if clientName, spec, match := adaptToolDefinition(entry, protocol, v1); match {
@@ -541,6 +576,10 @@ func sanitizeToolHistory(payload map[string]any, protocol wire.Protocol, declare
 		}
 		payload["messages"] = keptMessages
 	case wire.Responses:
+		if _, ok := payload["input"].(string); ok {
+			// An already-authored prompt may leave the string shorthand intact.
+			break
+		}
 		items := jsonutil.SliceAt(payload, "input")
 		for _, rawItem := range items {
 			item, _ := rawItem.(map[string]any)
@@ -557,7 +596,7 @@ func sanitizeToolHistory(payload map[string]any, protocol wire.Protocol, declare
 		keptItems := make([]any, 0, len(items))
 		for _, rawItem := range items {
 			item, _ := rawItem.(map[string]any)
-			if jsonutil.StringAt(item, "type") == "function_call_output" && dropped[jsonutil.StringAt(item, "call_id")] {
+			if typ := jsonutil.StringAt(item, "type"); (typ == "function_call_output" || typ == "custom_tool_call_output") && dropped[jsonutil.StringAt(item, "call_id")] {
 				continue
 			}
 			if kind := jsonutil.StringAt(item, "type"); kind == "function_call" || kind == "custom_tool_call" {

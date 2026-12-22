@@ -12,7 +12,7 @@ import (
 // The free tier accepts only agent-shaped requests, and its abuse checks expect
 // the system prompt the official CLI sends. These assets are the CLI's own
 // wording: the v1 text for /zen (OpenCode 1.x tool names) and the v2 text for
-// /inference and /zen/go (OpenCode 2.4.3). Client-specific Code Mode catalogs
+// /inference and /zen/go (OpenCode 2.6.7). Client-specific Code Mode catalogs
 // remain in the client's instructions rather than advertising gateway tools.
 //
 //go:embed opencode_prompt_v1.txt
@@ -94,12 +94,15 @@ func opencodeEnvironmentFields(environment *config.PromptEnvironmentConfig) []st
 
 // opencodeSystemPrompt assembles the full CLI system prompt for model and the
 // upstream generation's tool naming.
-func opencodeSystemPrompt(model string, v1 bool, environment *config.PromptEnvironmentConfig) string {
+func opencodeSystemPrompt(model string, v1 bool, environment *config.PromptEnvironmentConfig, name string) string {
 	if v1 {
 		return opencodePromptV1 + opencodeEnvironment(model, environment) + "\n" + opencodeSkills
 	}
 	apiModel := opencodeModelID(model)
-	return opencodePromptV2 + "\n# Your Model\n- Name: " + apiModel +
+	if name = strings.TrimSpace(name); name == "" || strings.ContainsAny(name, "\r\n") {
+		name = apiModel
+	}
+	return opencodePromptV2 + "\n# Your Model\n- Name: " + name +
 		"\n- Provider ID: opencode\n- Model ID: " + apiModel + "\n\n" +
 		opencodeSkillsV2 + "\nToday's date: " + time.Now().UTC().Format("Mon Jan 02 2006") +
 		"\n\nHere is some useful information about the environment you are running in:\n<env>\n" +
@@ -111,18 +114,39 @@ func opencodeSystemPrompt(model string, v1 bool, environment *config.PromptEnvir
 // already carries the marker is left untouched, so repeated shaping cannot
 // duplicate the prompt. System One payloads are not chat bodies and are never
 // touched.
-func injectOfficialPrompt(payload map[string]any, protocol wire.Protocol, v1 bool, environment *config.PromptEnvironmentConfig) bool {
+func injectOfficialPrompt(payload map[string]any, protocol wire.Protocol, v1 bool, environment *config.PromptEnvironmentConfig, name string) bool {
 	if payload == nil || protocol == wire.SystemOne {
 		return false
 	}
 	model, _ := payload["model"].(string)
-	prompt := opencodeSystemPrompt(model, v1, environment)
+	prompt := opencodeSystemPrompt(model, v1, environment, name)
 	switch protocol {
 	case wire.Chat:
 		return injectChatPrompt(payload, prompt)
 	case wire.Anthropic:
+		if !v1 && !carriesOpenCodePrompt(payload["system"]) {
+			// Messages keeps static and model-specific instructions in separate
+			// text blocks. Preserve the caller's own cache controls and blocks.
+			blocks := []any{
+				map[string]any{"type": "text", "text": strings.TrimSpace(opencodePromptV2)},
+				map[string]any{"type": "text", "text": strings.TrimSpace(strings.TrimPrefix(prompt, opencodePromptV2))},
+			}
+			switch system := payload["system"].(type) {
+			case []any:
+				blocks = append(blocks, system...)
+			case string:
+				if strings.TrimSpace(system) != "" {
+					blocks = append(blocks, map[string]any{"type": "text", "text": system})
+				}
+			}
+			payload["system"] = blocks
+			return true
+		}
 		return injectAnthropicPrompt(payload, prompt)
 	case wire.Responses:
+		if !v1 {
+			return injectV2ResponsesPrompt(payload, prompt)
+		}
 		return injectResponsesPrompt(payload, prompt)
 	default:
 		return false
@@ -194,7 +218,35 @@ func injectAnthropicPrompt(payload map[string]any, prompt string) bool {
 	return true
 }
 
-// injectResponsesPrompt prepends the prompt to the Responses instructions.
+// OpenCode 2.6.7 leads Responses input with a developer message. Keep the
+// original conversation and any existing developer messages in order.
+func injectV2ResponsesPrompt(payload map[string]any, prompt string) bool {
+	if carriesOpenCodePrompt(payload["instructions"]) {
+		return false
+	}
+	input, _ := payload["input"].([]any)
+	for _, raw := range input {
+		item, _ := raw.(map[string]any)
+		if (item["role"] == "developer" || item["role"] == "system") && carriesOpenCodePrompt(item["content"]) {
+			return false
+		}
+	}
+	if text, ok := payload["input"].(string); ok {
+		content := []any{map[string]any{"type": "input_text", "text": text}}
+		input = []any{map[string]any{"type": "message", "role": "user", "content": content}}
+	}
+	if instructions, ok := payload["instructions"].(string); ok {
+		if strings.TrimSpace(instructions) != "" {
+			prompt += "\n\n" + instructions
+		}
+		delete(payload, "instructions")
+	}
+	developer := map[string]any{"type": "message", "role": "developer", "content": prompt}
+	payload["input"] = append([]any{developer}, input...)
+	return true
+}
+
+// injectResponsesPrompt prepends the prompt to the 1.x Responses instructions.
 func injectResponsesPrompt(payload map[string]any, prompt string) bool {
 	instructions, exists := payload["instructions"]
 	if exists && carriesOpenCodePrompt(instructions) {

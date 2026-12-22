@@ -538,7 +538,7 @@ func (g *Gateway) doAnonymousProxyUpstream(ctx context.Context, route models.Rou
 	preparedBodies := make([][]byte, len(upstreams))
 	toolRenames := make([]*wire.ToolRenames, len(upstreams))
 	for i, baseURL := range upstreams {
-		preparedBodies[i], toolRenames[i] = prepareAnonymousBody(rawBody, protocol, models.IsV1Upstream(baseURL), g.requestEnvironment(ctx))
+		preparedBodies[i], toolRenames[i] = prepareAnonymousBody(rawBody, protocol, models.IsV1Upstream(baseURL), g.requestEnvironment(ctx), g.catalog.MetadataForTier(route.ID, config.TierZen))
 	}
 	for proxies < limit {
 		if ctx.Err() != nil {
@@ -738,12 +738,12 @@ func (g *Gateway) inferenceClient(proxy *proxyTransport, baseURL, model string) 
 // tools are renamed and completed for the lane v1 selects; an unchanged body is
 // returned as is.
 //
-// Both lanes put the full official tool set first, including title requests.
+// Both lanes put the available official tools first, including title requests.
 // Same-name client definitions are discarded; response adapters restore their
 // names and arguments. Client-only tools retain opaque wire names.
 // System One payloads are decision requests, not agent traffic, so they are
 // forwarded verbatim, as is a body that is not a JSON object.
-func prepareAnonymousBody(body []byte, protocol wire.Protocol, v1 bool, environment *config.PromptEnvironmentConfig) ([]byte, *wire.ToolRenames) {
+func prepareAnonymousBody(body []byte, protocol wire.Protocol, v1 bool, environment *config.PromptEnvironmentConfig, metadata models.Metadata) ([]byte, *wire.ToolRenames) {
 	if protocol == wire.SystemOne {
 		return body, nil
 	}
@@ -759,7 +759,7 @@ func prepareAnonymousBody(body []byte, protocol wire.Protocol, v1 bool, environm
 	if ensureAnonymousChatUsage(payload, protocol) {
 		changed = true
 	}
-	if injectOfficialPrompt(payload, protocol, v1, environment) {
+	if injectOfficialPrompt(payload, protocol, v1, environment, metadata.Name) {
 		changed = true
 	}
 	platform := ""
@@ -770,7 +770,7 @@ func prepareAnonymousBody(body []byte, protocol wire.Protocol, v1 bool, environm
 	if toolsChanged {
 		changed = true
 	}
-	if !v1 && protocol == wire.Chat && ensureV2CompletionLimit(payload) {
+	if !v1 && ensureV2CompletionLimit(payload, protocol, metadata.MaxOutput) {
 		changed = true
 	}
 	if !changed {
@@ -785,36 +785,51 @@ func prepareAnonymousBody(body []byte, protocol wire.Protocol, v1 bool, environm
 	return encoded, renames
 }
 
-// v2CompletionLimit is the 2.x client's fallback output limit, also used by
-// deepseek-v4.1-flash-free. Explicit client limits still take precedence.
-const v2CompletionLimit = 32000
-
-// ensureV2CompletionLimit adds the client's own max_completion_tokens when the
-// caller did not ask for a ceiling. A caller-supplied max_tokens or
-// max_completion_tokens wins, so an explicit limit is still honoured. It
-// reports whether the payload changed.
-func ensureV2CompletionLimit(payload map[string]any) bool {
-	if _, ok := payload["max_completion_tokens"]; ok {
+// The CLI uses the model's output limit, with a 32k fallback and a 256k
+// ceiling. The gateway has no session token measurements. Keep caller limits.
+func ensureV2CompletionLimit(payload map[string]any, protocol wire.Protocol, maxOutput int) bool {
+	for _, key := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
+		if _, ok := payload[key]; ok {
+			return false
+		}
+	}
+	if maxOutput <= 0 {
+		maxOutput = 32000
+	}
+	var key string
+	switch protocol {
+	case wire.Anthropic:
+		key = "max_tokens"
+	case wire.Responses:
+		key = "max_output_tokens"
+	case wire.Chat:
+		key = "max_completion_tokens"
+	default:
 		return false
 	}
-	if _, ok := payload["max_tokens"]; ok {
-		return false
-	}
-	payload["max_completion_tokens"] = v2CompletionLimit
+	payload[key] = min(maxOutput, 256000)
 	return true
 }
 
-// v2ChatKeyOrder is the order the 2.x client's JSON.stringify emits the keys of
-// a chat body in. Go serialises a map alphabetically, which puts
-// max_completion_tokens first where a real client starts with model; the bytes
-// parse the same either way, but the gateway exists to be indistinguishable, so
-// the skeleton is written in the client's order.
-var v2ChatKeyOrder = []string{"model", "messages", "tools", "stream", "stream_options", "max_completion_tokens"}
+// Write the fields in the order used by the CLI, then any extensions in
+// sorted order. Values still go through encoding/json.
+var v2KeyOrder = map[wire.Protocol][]string{
+	wire.Chat: {
+		"model", "messages", "tools", "tool_choice", "stream", "stream_options", "tool_stream", "max_completion_tokens", "max_tokens",
+		"temperature", "top_p", "frequency_penalty", "presence_penalty", "seed", "stop",
+	},
+	wire.Anthropic: {
+		"model", "system", "messages", "tools", "tool_choice", "stream", "max_tokens", "temperature", "top_p", "top_k",
+		"stop_sequences", "thinking", "output_config", "cache_control", "container", "inference_geo", "metadata", "service_tier", "speed",
+	},
+	wire.Responses: {
+		"model", "input", "stream", "max_output_tokens", "temperature", "top_p", "presence_penalty", "frequency_penalty",
+		"store", "metadata", "safety_identifier", "stream_options", "top_logprobs", "prompt_cache_key", "include", "reasoning",
+		"text", "service_tier", "max_tool_calls", "parallel_tool_calls", "truncation", "tools", "tool_choice",
+	},
+}
 
-// marshalV2ChatBody encodes a chat payload with v2ChatKeyOrder first and any
-// remaining keys sorted after it. Values still go through encoding/json, so
-// only the key order differs from a plain marshal.
-func marshalV2ChatBody(payload map[string]any) ([]byte, error) {
+func marshalV2Body(payload map[string]any, order []string) ([]byte, error) {
 	var buffer bytes.Buffer
 	buffer.WriteByte('{')
 	written := make(map[string]bool, len(payload))
@@ -842,7 +857,7 @@ func marshalV2ChatBody(payload map[string]any) ([]byte, error) {
 		written[key] = true
 		return nil
 	}
-	for _, key := range v2ChatKeyOrder {
+	for _, key := range order {
 		if err := write(key); err != nil {
 			return nil, err
 		}
@@ -863,12 +878,9 @@ func marshalV2ChatBody(payload map[string]any) ([]byte, error) {
 	return buffer.Bytes(), nil
 }
 
-// encodeAnonymousBody renders a shaped anonymous payload in the byte layout the
-// lane's client produces: 2.x chat bodies keep the client's key order, every
-// other lane keeps plain encoding/json.
 func encodeAnonymousBody(payload map[string]any, protocol wire.Protocol, v1 bool) ([]byte, error) {
-	if !v1 && protocol == wire.Chat {
-		return marshalV2ChatBody(payload)
+	if order := v2KeyOrder[protocol]; !v1 && len(order) > 0 {
+		return marshalV2Body(payload, order)
 	}
 	return jsonutil.Marshal(payload)
 }
@@ -951,7 +963,7 @@ func (g *Gateway) shapeKeyBody(ctx context.Context, body []byte, route models.Ro
 	if tier == config.TierGo {
 		baseURL = g.cfg.Upstream.Go
 	}
-	shaped, renames := prepareAnonymousBody(body, route.ProtocolFor(tier), models.IsV1Upstream(baseURL), g.requestEnvironment(ctx))
+	shaped, renames := prepareAnonymousBody(body, route.ProtocolFor(tier), models.IsV1Upstream(baseURL), g.requestEnvironment(ctx), g.catalog.MetadataForTier(route.ID, tier))
 	return shaped, renames, !bytes.Equal(shaped, body)
 }
 
@@ -1342,24 +1354,16 @@ func (g *Gateway) recordUpstreamAttempt(ctx context.Context, route models.Route,
 	}
 }
 
-// upstreamRequest builds the POST for one attempt: baseURL plus the protocol's
-// /v1/... route, carrying body. The header set follows the lane: setV1Headers
-// when models.IsV1Upstream(baseURL), setV2Headers otherwise. Anthropic
-// endpoints on a v2 lane gain beta=true, matching the 2.x client; the 1.x lane
-// keeps its shape. key is sent as x-api-key (with anthropic-version) on the
-// Anthropic protocol and as a Bearer token on every other one; the anonymous
-// lane passes anonymousZenKey. The 2.4.3 client gzips model bodies sent to
-// OpenCode's own hosts, so those requests carry Content-Encoding: gzip.
+// upstreamRequest builds one model POST. OpenCode's Messages provider uses
+// beta headers, while the beta query belongs to the direct Anthropic provider.
 func upstreamRequest(ctx context.Context, baseURL string, protocol wire.Protocol, body []byte, ids identity.RequestIDs, key string) (*http.Request, error) {
 	v1 := models.IsV1Upstream(baseURL)
 	endpoint := strings.TrimRight(baseURL, "/") + wire.Path(protocol)
 	if !v1 {
 		endpoint = strings.TrimRight(baseURL, "/") + v2EndpointPath(baseURL, protocol)
 	}
-	if protocol == wire.Anthropic && !v1 {
-		endpoint = withAnthropicBeta(endpoint)
-	}
-	// 2.4.3 compresses model request bodies for OpenCode's own hosts. Custom
+	plain := body
+	// 2.6.7 compresses model request bodies for OpenCode's own hosts. Custom
 	// base URLs and the v1 lane keep plain JSON.
 	encoded := !v1 && isOpencodeHost(baseURL)
 	if encoded {
@@ -1378,9 +1382,9 @@ func upstreamRequest(ctx context.Context, baseURL string, protocol wire.Protocol
 		req.Header.Set("Content-Encoding", "gzip")
 	}
 	if v1 {
-		setV1Headers(req.Header, protocol, body, ids)
+		setV1Headers(req.Header, protocol, plain, ids)
 	} else {
-		setV2Headers(req.Header, protocol, ids)
+		setV2Headers(req.Header, protocol, plain, ids)
 	}
 	if protocol == wire.Anthropic {
 		req.Header.Set("x-api-key", key)
@@ -1395,7 +1399,7 @@ func upstreamRequest(ctx context.Context, baseURL string, protocol wire.Protocol
 }
 
 // isOpencodeHost reports whether baseURL is an HTTPS OpenCode endpoint. The
-// 2.4.3 client compresses request bodies only for its own hosts, not for a
+// 2.6.7 client compresses request bodies only for its own hosts, not for a
 // custom proxy or a plain-HTTP test server.
 func isOpencodeHost(baseURL string) bool {
 	parsed, err := url.Parse(baseURL)
@@ -1406,15 +1410,29 @@ func isOpencodeHost(baseURL string) bool {
 	return host == "opencode.ai" || strings.HasSuffix(host, ".opencode.ai")
 }
 
-// gzipBody compresses a v2 model request body the way the 2.4.3 client does:
-// gzip at the default level, or level 1 above 2 MiB.
-func gzipBody(body []byte) ([]byte, error) {
-	level := gzip.DefaultCompression
-	if len(body) > 2*1024*1024 {
-		level = gzip.BestSpeed
+// The CLI compares JavaScript string length (UTF-16 units), not the UTF-8
+// byte count. Only scan bodies large enough to cross the threshold.
+func v2GzipLevel(body []byte) int {
+	const threshold = 2 * 1024 * 1024
+	if len(body) <= threshold {
+		return gzip.DefaultCompression
 	}
+	units := 0
+	for _, r := range string(body) {
+		units++
+		if r > 0xffff {
+			units++
+		}
+		if units > threshold {
+			return gzip.BestSpeed
+		}
+	}
+	return gzip.DefaultCompression
+}
+
+func gzipBody(body []byte) ([]byte, error) {
 	var buf bytes.Buffer
-	writer, err := gzip.NewWriterLevel(&buf, level)
+	writer, err := gzip.NewWriterLevel(&buf, v2GzipLevel(body))
 	if err != nil {
 		return nil, err
 	}
@@ -1427,38 +1445,21 @@ func gzipBody(body []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// v2EndpointPath returns the route a 2.1 client posts to on a v2 origin. The
-// 2.1 client groups /inference routes by provider family, so the family
-// segment sits between the origin and the protocol path (a 2.0.32 client
-// posted the protocol path directly, and that route still answers). Origins
-// that are not the /inference gateway — a custom base, or /zen/go — keep the
-// flat route, because the family grouping is specific to /inference.
+// Only /inference groups routes by provider family. Custom bases and /zen/go
+// use flat paths.
 func v2EndpointPath(baseURL string, protocol wire.Protocol) string {
 	parsed, err := url.Parse(baseURL)
 	if err != nil || !strings.HasSuffix(strings.TrimRight(parsed.Path, "/"), "/inference") {
 		return wire.Path(protocol)
 	}
-	family := "openai"
-	if protocol == wire.Anthropic {
-		family = "anthropic"
+	switch protocol {
+	case wire.Anthropic:
+		return "/anthropic" + wire.Path(protocol)
+	case wire.SystemOne:
+		return "/systemone" + wire.Path(protocol)
+	default:
+		return "/openai" + wire.Path(protocol)
 	}
-	return "/" + family + wire.Path(protocol)
-}
-
-// withAnthropicBeta marks an Anthropic endpoint as beta the way the OpenCode
-// 2.x client does, preserving any query a configured base URL already carries.
-func withAnthropicBeta(endpoint string) string {
-	parsed, err := url.Parse(endpoint)
-	if err != nil {
-		return endpoint
-	}
-	query := parsed.Query()
-	if query.Get("beta") == "true" {
-		return endpoint
-	}
-	query.Set("beta", "true")
-	parsed.RawQuery = query.Encode()
-	return parsed.String()
 }
 
 // setV1Headers renders the v1 lane's header set, that of an OpenCode 1.19.3
@@ -1500,9 +1501,8 @@ func setV1Headers(header http.Header, protocol wire.Protocol, body []byte, ids i
 // x-session-affinity and X-Session-Id, and a bare 40-character hex
 // x-opencode-project. The v2 gate rejects x-opencode-request and canonical
 // prj_* project ids with 403 FreeTierError, so neither is sent. Anthropic
-// requests carry a fixed anthropic-beta set; upstreamRequest adds
-// anthropic-version and the beta query.
-func setV2Headers(header http.Header, protocol wire.Protocol, ids identity.RequestIDs) {
+// beta flags depend on the uncompressed request body.
+func setV2Headers(header http.Header, protocol wire.Protocol, body []byte, ids identity.RequestIDs) {
 	header.Set("x-opencode-client", "cli")
 	rootSession := ids.Session
 	if ids.ParentSession != "" {
@@ -1527,8 +1527,72 @@ func setV2Headers(header http.Header, protocol wire.Protocol, ids identity.Reque
 	header.Set("traceparent", "00-"+traceID+"-"+spanID+"-01")
 	header.Set("b3", traceID+"-"+spanID+"-1-"+parentSpanID)
 	if protocol == wire.Anthropic {
-		header.Set("anthropic-beta", "interleaved-thinking-2025-05-14")
+		header.Set("anthropic-beta", v2AnthropicBetas(body))
+	} else if protocol == wire.SystemOne {
+		header.Set("TypeSafe-Danger-Zone-Images", "true")
 	}
+}
+
+// v2AnthropicBetas follows the Messages transport's feature order. A string
+// message has no blocks, so only decode array content for these flags.
+func v2AnthropicBetas(body []byte) string {
+	var input struct {
+		ContextManagement struct {
+			Edits []json.RawMessage `json:"edits"`
+		} `json:"context_management"`
+		Messages []struct {
+			Role         string
+			Content      json.RawMessage
+			OutputConfig json.RawMessage `json:"output_config"`
+		}
+		Speed    json.RawMessage
+		Thinking struct {
+			Type, Display string
+			BlockBinding  json.RawMessage `json:"block_binding"`
+		}
+	}
+	_ = json.Unmarshal(body, &input)
+	compact := len(input.ContextManagement.Edits) > 0
+	var outputConfig, inlineTools bool
+	for _, message := range input.Messages {
+		system := message.Role == "system"
+		outputConfig = outputConfig || system && isPresentJSON(message.OutputConfig)
+		if len(message.Content) == 0 || message.Content[0] != '[' {
+			continue
+		}
+		var blocks []struct{ Type string }
+		_ = json.Unmarshal(message.Content, &blocks)
+		for _, block := range blocks {
+			switch block.Type {
+			case "compaction":
+				compact = true
+			case "tool_addition", "tool_removal":
+				inlineTools = inlineTools || system
+			}
+		}
+	}
+	betas := []string{"interleaved-thinking-2025-05-14"}
+	if compact {
+		betas = append(betas, "compact-2026-01-12")
+	}
+	if outputConfig {
+		betas = append(betas, "mid-conversation-output-config-2026-07-01")
+	}
+	if inlineTools {
+		betas = append(betas, "inline-tools-2026-09-15")
+	}
+	if isPresentJSON(input.Speed) {
+		betas = append(betas, "fast-mode-2026-02-01")
+	}
+	if input.Thinking.Type != "disabled" {
+		if isPresentJSON(input.Thinking.BlockBinding) {
+			betas = append(betas, "thinking-binding-controls-2026-08-01")
+		}
+		if input.Thinking.Display == "titles" {
+			betas = append(betas, "thinking-display-titles-2026-12-01")
+		}
+	}
+	return strings.Join(betas, ",")
 }
 
 // v1ProviderUtils names the provider-utils version of the AI SDK package the

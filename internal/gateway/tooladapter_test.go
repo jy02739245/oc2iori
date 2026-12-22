@@ -165,10 +165,10 @@ func TestToolAdapterDefinitions(t *testing.T) {
 				t.Fatal("not shaped")
 			}
 			tools := payload["tools"].([]any)
-			if len(tools) != len(officialToolNames(false)) {
+			if len(tools) != len(defaultToolNames(false)) {
 				t.Fatalf("got %d declarations, want the complete official set", len(tools))
 			}
-			for index, name := range officialToolNames(false) {
+			for index, name := range defaultToolNames(false) {
 				tool := tools[index].(map[string]any)
 				expected := officialTool(protocol, name, false, "darwin")
 				if !reflect.DeepEqual(tool, expected) {
@@ -256,7 +256,7 @@ func TestToolAdapterCompletesOfficialToolsAndV1(t *testing.T) {
 		payload := map[string]any{"tools": []any{adapterTool(protocol, "create_goal", map[string]any{"type": "object", "properties": map[string]any{}})}}
 		renameAndCompleteTools(payload, protocol, false, "darwin")
 		tools := payload["tools"].([]any)
-		if len(tools) != len(officialToolNames(false))+1 {
+		if len(tools) != len(defaultToolNames(false))+1 {
 			t.Fatal("client-only tool or full official set missing")
 		}
 		_, name, _ := toolSchema(tools[len(tools)-1].(map[string]any), protocol)
@@ -308,7 +308,7 @@ func TestOfficialToolsPrecedeClientOnlyTools(t *testing.T) {
 			payload := map[string]any{"tools": items}
 			renames, _ := renameAndCompleteTools(payload, protocol, v1, "darwin")
 			tools := payload["tools"].([]any)
-			officials := officialToolset(protocol, v1, "darwin")
+			officials := officialToolsetVisible(protocol, v1, "darwin", nil, nil)
 			if len(tools) != len(officials)+1 || !reflect.DeepEqual(tools[:len(officials)], officials) {
 				t.Fatalf("%s v1=%v: official contracts must come first without duplicates", protocol, v1)
 			}
@@ -409,7 +409,7 @@ func TestToolAdapterLegacyFunctions(t *testing.T) {
 		if _, exists := payload["functions"]; exists {
 			t.Fatal("legacy declarations retained")
 		}
-		if len(payload["tools"].([]any)) != len(officialToolNames(false)) {
+		if len(payload["tools"].([]any)) != len(defaultToolNames(false)) {
 			t.Fatal("legacy declaration duplicated or official set incomplete")
 		}
 		if payload["function_call"].(map[string]any)["name"] != "edit" {
@@ -720,8 +720,8 @@ func TestHiddenOfficialTools(t *testing.T) {
 	if hidden["websearch"] || hidden["webfetch"] {
 		t.Fatalf("declared official web tools must stay published: %#v", hidden)
 	}
-	if hiddenOfficialTools([]string{"Read", "Edit", "Write"}, false) != nil {
-		t.Fatal("a client without a command tool keeps the full official set")
+	if hidden := hiddenOfficialTools([]string{"Read", "Edit", "Write"}, false); !reflect.DeepEqual(hidden, map[string]bool{"generate_image": true, "generate_video": true}) {
+		t.Fatalf("a file-only client should omit only media tools: %v", hidden)
 	}
 	if hiddenOfficialTools([]string{"exec_command"}, true) != nil {
 		t.Fatal("the 1.x lane keeps the full official set")

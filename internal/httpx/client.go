@@ -3,7 +3,7 @@ package httpx
 // v2ClientVersion is the OpenCode 2.x CLI release the gateway claims to be on
 // the v2 lanes (/inference and /zen/go). The request assets and wire layout
 // are captured from the same release.
-const v2ClientVersion = "2.4.3"
+const v2ClientVersion = "2.6.7"
 
 // v1ClientVersion is the OpenCode 1.x release the gateway claims to be on the
 // v1 lane (/zen), and v1BunVersion is the Bun runtime that release ships with.

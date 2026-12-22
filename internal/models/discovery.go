@@ -64,6 +64,7 @@ type capabilityProvider struct {
 }
 
 type capabilityModel struct {
+	Name             string                     `json:"name"`
 	ID               string                     `json:"id"`
 	Status           string                     `json:"status"`
 	Provider         *capabilityModelProvider   `json:"provider"`
@@ -90,6 +91,7 @@ type capabilityModelLimit struct {
 // windows and feature flags from the catalog instead of guessing. It is
 // purely additive: routing does not depend on any of these fields.
 type Metadata struct {
+	Name             string   `json:"name,omitempty"`
 	ContextWindow    int      `json:"context_window,omitempty"`
 	MaxInput         int      `json:"max_input,omitempty"`
 	MaxOutput        int      `json:"max_output,omitempty"`
@@ -114,6 +116,7 @@ type Cost struct {
 
 func (m *capabilityModel) metadata() Metadata {
 	md := Metadata{
+		Name:             m.Name,
 		Reasoning:        m.Reasoning,
 		ToolCall:         m.ToolCall,
 		StructuredOutput: m.StructuredOutput,

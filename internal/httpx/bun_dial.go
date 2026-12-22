@@ -31,9 +31,8 @@ func (err *ProxyConnectError) Error() string {
 	return fmt.Sprintf("proxy refused CONNECT: HTTP %d", err.StatusCode)
 }
 
-// bunClientHello returns the ClientHello of Bun's fetch, captured from Bun
-// OpenCode 2.4.3's Bun 1.4.4. Bun links its own BoringSSL, so it is the same on every
-// platform: JA4 t13d1713h1, no GREASE, no padding, http/1.1 as the only ALPN
+// bunClientHello returns the ClientHello of Bun's fetch, captured from OpenCode
+// 2.6.7 on macOS. The handshake has no GREASE or padding, http/1.1 as the only ALPN
 // protocol and X25519MLKEM768 as the first key share. uTLS keeps handshake
 // state in the extensions, so every connection needs a fresh spec.
 func bunClientHello() *utls.ClientHelloSpec {

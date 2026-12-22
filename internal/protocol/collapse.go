@@ -30,6 +30,7 @@ func CollapseStream(reader io.Reader, protocol Protocol, model string) ([]byte, 
 	acc.response.Model = model
 	terminated := false
 	streamErr := error(nil)
+	var nativeOutput []json.RawMessage
 	readErr := readSSE(reader, func(eventName, data string) error {
 		events, err := parser.Parse(eventName, data)
 		if err != nil {
@@ -39,6 +40,21 @@ func CollapseStream(reader io.Reader, protocol Protocol, model string) ([]byte, 
 		for _, event := range events {
 			switch event.Kind {
 			case "done":
+				if protocol == Responses {
+					// The terminal snapshot preserves custom tools and native output ordering.
+					var terminal struct {
+						Response json.RawMessage `json:"response"`
+					}
+					if err := json.Unmarshal([]byte(data), &terminal); err != nil {
+						return err
+					}
+					var response struct {
+						Output []json.RawMessage `json:"output"`
+					}
+					if json.Unmarshal(terminal.Response, &response) == nil && response.Output != nil {
+						nativeOutput = response.Output
+					}
+				}
 				terminated = true
 				return errStreamNormalTermination
 			case "error":
@@ -62,7 +78,11 @@ func CollapseStream(reader io.Reader, protocol Protocol, model string) ([]byte, 
 		}
 		return nil, errSSEUnexpectedEOF
 	}
-	return json.Marshal(encodeBridgeResponse(protocol, acc.response))
+	response := encodeBridgeResponse(protocol, acc.response)
+	if nativeOutput != nil {
+		response["output"] = nativeOutput
+	}
+	return json.Marshal(response)
 }
 
 // collapseAccumulator folds bridge stream events into one bridgeResponse.
